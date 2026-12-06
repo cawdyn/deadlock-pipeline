@@ -1,0 +1,1 @@
+select match_date, count(*) as match_date_count from hero_stats group by match_date order by match_date desc;
