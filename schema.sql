@@ -26,3 +26,4 @@ create table hero_stats (hero_id int not null,
     updated_at timestamptz not null default now(),
     primary key (hero_id, match_date));
 
+create table heroes (hero_id int not null primary key, hero_name text not null);

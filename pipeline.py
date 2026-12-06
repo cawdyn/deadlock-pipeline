@@ -11,15 +11,20 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 # 2. start of the day, 3 days ago (UTC)
 min_unix_timestamp = int((datetime.now(timezone.utc) - timedelta(days=3)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
 
-# 3. GET hero stats
-url = 'https://api.deadlock-api.com/v1/analytics/hero-stats'
+# 3. GET hero stats and names
+stats_url = 'https://api.deadlock-api.com/v1/analytics/hero-stats'
+names_url = 'https://api.deadlock-api.com/v1/assets/heroes'
 params = {
     "bucket": "start_time_day",
     "game_mode": "normal",
     "min_unix_timestamp": min_unix_timestamp
 }
-response = requests.get(url, params=params)
-data = response.json()
+stats_response = requests.get(stats_url, params=params)
+stats_response.raise_for_status()
+names_response = requests.get(names_url)
+names_response.raise_for_status()
+data = stats_response.json()
+hero_names = {hero['id']: hero['name'] for hero in names_response.json()}
 
 # 4. Convert data into rows for db table
 rows = []
@@ -52,9 +57,10 @@ for row in data:
               row['bucket_matches_since_first_day'])
     rows.append(db_row)
 
+
 # 5. Connect with psycopg and run an INSERT ... ON CONFLICT upsert
 #    for all rows (cursor.executemany)
-sql = """
+stats_sql = """
 INSERT INTO hero_stats (
 hero_id, match_date, wins, losses, matches_played, matches_per_bucket, total_kills, total_deaths, total_assists, total_net_worth, total_last_hits,
 total_denies, total_player_damage, total_player_damage_taken, total_boss_damage, total_creep_damage, total_neutral_damage, total_max_health, total_shots_hit, total_shots_missed,
@@ -87,9 +93,17 @@ ON CONFLICT (hero_id, match_date) DO UPDATE SET
    bucket_matches_since_first_day = EXCLUDED.bucket_matches_since_first_day,
    updated_at = now()
 """
+names_sql = """
+INSERT INTO heroes (hero_id, hero_name)
+VALUES (%s, %s)
+ON CONFLICT (hero_id) DO UPDATE SET
+   hero_name = EXCLUDED.hero_name
+"""
 with psycopg.connect(DATABASE_URL) as conn:
     with conn.cursor() as cur:
-        cur.executemany(sql, rows)
+        cur.executemany(stats_sql, rows)
+        cur.executemany(names_sql, [(hero_id, hero_names[hero_id]) for hero_id in hero_names])
 
 # 6. Commit, print how many rows were written
-print(f"Upserted {len(rows)} rows")
+print(f"Upserted {len(rows)} stats rows")
+print(f"Upserted {len(hero_names)} hero names")
