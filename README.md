@@ -1,94 +1,137 @@
 # deadlock-pipeline
 
-A daily ETL pipeline that collects hero statistics for Valve's game **Deadlock** from the community [Deadlock API](https://deadlock-api.com) and stores them in PostgreSQL on a self-hosted home server.
+A daily ETL pipeline and dashboard for hero statistics in Valve's game **Deadlock**. It pulls data from the community [Deadlock API](https://deadlock-api.com), stores it in PostgreSQL on a home server, and shows win rates, pick rates and weekly changes in Streamlit.
 
-## Summary
+**Stack:** Python, SQL, PostgreSQL 17, Docker, Streamlit, pandas, SQLAlchemy, cron, systemd, Ubuntu
 
-Every morning at 6:00 AM, a cron job runs a Python script that pulls per-hero, per-day stats (normal game mode) from the Deadlock API and loads them into a PostgreSQL table. Because the API keeps adding matches to recent days as they are processed, each run re-fetches the **last 3 days** and **upserts** them, so recent numbers are refreshed instead of duplicated or left stale. The table was backfilled with 30 days of history on the first run.
+<!-- Add a screenshot as docs/dashboard.png, then uncomment the next line.
+![Hero Detail tab of the dashboard](docs/dashboard.png)
+-->
 
-Stats are stored as **raw totals** (wins, matches, kills, damage, etc.) rather than precomputed rates, so rates like win rate or accuracy can be computed correctly in SQL at any level of aggregation.
+## What it found
 
-The data will feed future analysis projects and my existing [Deadlock Coach](https://github.com/cawdyn/deadlock-coach) project.
+Kelvin's win rate fell from about 54% to 49% on November 30, 2026, and stayed down. The drop lines up with the November 29 patch, which rebalanced his Arctic Beam. Query 8 in [`queries.sql`](queries.sql) shows the day-by-day change.
 
-## Architecture
+## How it works
 
 ```
-Deadlock API ──► Python (requests) ──► PostgreSQL 17 (Docker)
-                      ▲
-          cron, daily at 6:00 AM
-          on a home Ubuntu server
-          (remote access via Tailscale)
+Deadlock API ──► pipeline.py ──► PostgreSQL 17 ──► Streamlit dashboard
+                 (cron, 6 AM)       (Docker)        (systemd service)
+
+                 all on a home Ubuntu server, reached over Tailscale
 ```
 
-- **Extract:** `requests` calls the hero stats endpoint with day buckets.
-- **Transform:** converts Unix day buckets to dates and maps API fields to table columns.
-- **Load:** `psycopg` upserts rows with `INSERT ... ON CONFLICT DO UPDATE`.
+- **Extract:** `requests` gets per-hero, per-day stats for normal mode, plus the list of hero names.
+- **Transform:** Unix timestamps become dates, and API fields are mapped to table columns.
+- **Load:** `psycopg` upserts both tables in one transaction, so a failed run leaves no partial data.
 
-## Table: `hero_stats`
+On the server, a health check alerts me if a daily run doesn't finish. A nightly `pg_dump` keeps the last 7 days of backups. Both are set up in cron, not in this repo.
 
-One row per **hero per day**. Primary key: `(hero_id, match_date)`.
+## Dashboard
 
-| Column group | Type | Notes |
+| Tab | What it shows |
+|---|---|
+| All heroes | Matches, win rate and pick rate for every hero |
+| Hero Detail | One hero's totals and a daily win-rate chart |
+| Weekly Movers | The biggest win-rate changes in the last full week, compared with the week before |
+
+Query results are cached for an hour, since the data only changes once a day.
+
+## Data model
+
+**`hero_stats`** has one row per hero per day, with primary key `(hero_id, match_date)`.
+
+| Columns | Type | Notes |
 |---|---|---|
 | `hero_id`, `match_date` | `int`, `date` | Composite primary key |
-| `wins`, `losses`, `matches_played`, `matches_per_bucket` | `int` | Match counts |
-| `total_*` (kills, deaths, damage, net worth, shots, etc.) | `bigint` | Several totals exceed 2.1 billion, the `int` limit |
+| `wins`, `losses`, `matches_played` | `int` | Match counts for that hero |
+| `matches_per_bucket` | `int` | Hero slots filled that day across all heroes (12 per game) |
+| `total_*` | `bigint` | Kills, deaths, damage, net worth, shots and more |
 | `updated_at` | `timestamptz` | When the row was last written |
 
-Full definition: [`schema.sql`](schema.sql)
+**`heroes`** maps `hero_id` to `hero_name`. Full definitions are in [`schema.sql`](schema.sql).
 
-## Design Decisions
+## Design decisions
 
-- **Upsert with a 3-day window:** recent days are still receiving matches, so each run refreshes them using `ON CONFLICT (hero_id, match_date) DO UPDATE`.
-- **Composite primary key:** guarantees exactly one row per hero per day, so reruns are safe (idempotent).
-- **Raw totals, not rates:** averaging percentages across days gives wrong answers; summing totals and dividing does not.
-- **`BIGINT` for totals:** values like total net worth already exceed the 32-bit integer limit.
-- **Secrets in `.env`:** the database URL is loaded with `python-dotenv` and never committed.
+- **Re-fetch the last 3 days on every run.** The API keeps adding matches to recent days, so one fetch per day would leave stale numbers.
+- **Upsert on `(hero_id, match_date)`.** Running the pipeline twice updates rows and never duplicates them.
+- **Store totals, not rates.** Averaging daily percentages gives a 100-match day the same weight as a 10,000-match day. Rates are calculated in SQL as sum divided by sum.
+- **Use `BIGINT` for totals.** Daily net worth already exceeds the 32-bit limit of about 2.1 billion.
+- **Calculate pick rate from hero slots.** `matches_per_bucket` counts slots, not games. I checked this by comparing it with the sum of `matches_played` (query 2), so pick rate is `100 * 12 * picks / slots`.
 
-## How to Run
+## Run it yourself
 
-1. Clone the repo and enter it:
+You need Python 3.12 or newer and a PostgreSQL database.
+
+1. Clone the repo and install the dependencies:
    ```bash
    git clone https://github.com/cawdyn/deadlock-pipeline.git
    cd deadlock-pipeline
-   ```
-2. Create and activate a virtual environment, then install dependencies:
-   ```bash
    python3 -m venv .venv
    source .venv/bin/activate
    pip install -r requirements.txt
    ```
-3. Create the table by running `schema.sql` against your PostgreSQL database.
-4. Create a `.env` file in the project folder:
+2. Create a `.env` file with your database URL. It is gitignored.
    ```
    DATABASE_URL=postgresql://USER:PASSWORD@localhost:5432/homelab
    ```
-5. Run the pipeline:
+3. Create the tables:
+   ```bash
+   psql "postgresql://USER:PASSWORD@localhost:5432/homelab" -f schema.sql
+   ```
+4. Load the data:
    ```bash
    python pipeline.py
    ```
-6. (Optional) Schedule it daily at 6:00 AM with cron:
+   This loads the last 3 days. For more history, raise `timedelta(days=3)` in `pipeline.py` for the first run, then change it back.
+5. Start the dashboard, then open http://localhost:8501:
+   ```bash
+   streamlit run dashboard/app.py
    ```
-   0 6 * * * cd /path/to/deadlock-pipeline && /path/to/deadlock-pipeline/.venv/bin/python pipeline.py >> /path/to/deadlock-pipeline/pipeline.log 2>&1
+6. Optional: schedule a daily run with cron.
+   ```
+   0 6 * * * cd /path/to/deadlock-pipeline && .venv/bin/python pipeline.py >> pipeline.log 2>&1
    ```
 
-## Sample Query
+## Example query
 
-Win rate per hero across all collected days:
+The biggest win-rate changes for one week, using a window function:
 
 ```sql
-SELECT
-    heroes.hero_name,
-    SUM(matches_played) AS matches,
-    ROUND(100.0 * SUM(wins) / SUM(matches_played), 2) AS win_rate_pct
-FROM hero_stats
-LEFT JOIN heroes on hero_stats.hero_id = heroes.hero_id
-GROUP BY hero_stats.hero_id, heroes.hero_name
-ORDER BY win_rate_pct DESC;
+WITH weekly AS (
+    SELECT
+        heroes.hero_name,
+        DATE_TRUNC('week', match_date)::date AS week,
+        ROUND(100.0 * SUM(wins) / SUM(matches_played), 2) AS win_rate
+    FROM hero_stats
+    LEFT JOIN heroes ON heroes.hero_id = hero_stats.hero_id
+    GROUP BY hero_stats.hero_id, heroes.hero_name, week
+),
+changes AS (
+    SELECT
+        hero_name,
+        week,
+        win_rate,
+        win_rate - LAG(win_rate) OVER (PARTITION BY hero_name ORDER BY week) AS change
+    FROM weekly
+)
+SELECT hero_name, win_rate, change
+FROM changes
+WHERE week = '2026-11-30'
+ORDER BY ABS(change) DESC NULLS LAST;
 ```
 
-## Future Work
+[`queries.sql`](queries.sql) has all eight analysis queries.
 
-- `heroes` lookup table to show hero names instead of IDs
-- Dashboard (Streamlit or Grafana) for win rate and pick rate trends
-- Player-level stats table to feed Deadlock Coach
+## Known limits
+
+- The current day is always partial, so its numbers move until the day is over.
+- Heroes released partway through the data show a low pick rate, because the days before their release still count.
+
+## Next steps
+
+- Add a player-level stats table to feed [Deadlock Coach](https://github.com/cawdyn/Deadlock-Coach)
+
+---
+
+Not affiliated with Valve. Deadlock is a trademark of Valve Corporation.
