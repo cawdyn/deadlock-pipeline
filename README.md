@@ -4,9 +4,8 @@ A daily ETL pipeline and dashboard for hero statistics in Valve's game **Deadloc
 
 **Stack:** Python, SQL, PostgreSQL 17, Docker, Streamlit, pandas, SQLAlchemy, cron, systemd, Ubuntu
 
-<!-- Add a screenshot as docs/dashboard.png, then uncomment the next line.
-![Hero Detail tab of the dashboard](docs/dashboard.png)
--->
+<img width="1836" height="541" alt="image" src="https://github.com/user-attachments/assets/59ce77a5-c81d-4f25-8ce4-b2e5bdd315fc" />
+
 
 ## What it found
 
